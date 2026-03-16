@@ -1,0 +1,794 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Serial Tracker — Supabase + TVMaze</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          colors: {
+            bg: '#0b1020',
+            panel: '#11182b',
+            panel2: '#18233d',
+            line: '#28324d',
+            brand: '#7c3aed',
+            brand2: '#a855f7'
+          },
+          boxShadow: {
+            soft: '0 10px 30px rgba(0,0,0,.35)'
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    html { scroll-behavior: smooth; }
+    body {
+      background:
+        radial-gradient(circle at top left, rgba(124,58,237,.20), transparent 28%),
+        radial-gradient(circle at top right, rgba(168,85,247,.12), transparent 22%),
+        linear-gradient(180deg, #0b1020 0%, #0a0f1c 100%);
+      min-height: 100vh;
+    }
+    .glass {
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(17, 24, 43, .78);
+    }
+    .summary-clamp {
+      display: -webkit-box;
+      -webkit-line-clamp: 4;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+    }
+    input[type="checkbox"] { accent-color: #7c3aed; }
+  </style>
+</head>
+<body class="text-white">
+  <div id="app" class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6"></div>
+
+  <script type="module">
+    import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+
+    const SUPABASE_URL = 'https://vkunqeeygdxthcbivoer.supabase.co';
+    const SUPABASE_ANON_KEY = 'sb_publishable_DVb31xDeU0Vy2yDPVfR5NQ_8Fsq6riw';
+
+    const STATUS = {
+      watching: 'Просмотр',
+      planned: 'Планирую посмотреть',
+      completed: 'Завершено'
+    };
+
+    const REACTION_LABELS = {
+      like: 'Понравилось',
+      dislike: 'Не понравилось',
+      none: 'Без реакции'
+    };
+
+    const app = document.getElementById('app');
+    const state = {
+      supabase: null,
+      session: null,
+      user: null,
+      loading: true,
+      authMode: 'login',
+      authError: '',
+      authInfo: '',
+      query: '',
+      searching: false,
+      searchResults: [],
+      searchVisible: true,
+      searchNotice: '',
+      userShows: [],
+      recommendedShows: [],
+      activeStatus: 'watching',
+      selectedShowRow: null,
+      selectedEpisodes: [],
+      dashboard: { nextToWatch: [], releaseCalendar: [] },
+      busyMap: {}
+    };
+
+    const $ = (s, root = document) => root.querySelector(s);
+    const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+    const busy = (key, value) => { state.busyMap[key] = value; render(); };
+    const isBusy = key => !!state.busyMap[key];
+
+    function safeInitSupabase() {
+      if (!SUPABASE_URL || SUPABASE_URL.includes('PASTE_') || !SUPABASE_ANON_KEY || SUPABASE_ANON_KEY.includes('PASTE_')) return null;
+      return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+        auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: true }
+      });
+    }
+
+    state.supabase = safeInitSupabase();
+
+    const esc = (v = '') => String(v)
+      .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;').replaceAll("'", '&#039;');
+
+    function stripHtml(html = '') {
+      const div = document.createElement('div');
+      div.innerHTML = html;
+      return div.textContent || div.innerText || '';
+    }
+
+    function fmtDate(value, withTime = false) {
+      if (!value) return 'Нет даты';
+      const d = new Date(value);
+      if (Number.isNaN(d.getTime())) return 'Нет даты';
+      return new Intl.DateTimeFormat('ru-RU', withTime
+        ? { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }
+        : { day: '2-digit', month: 'long', year: 'numeric' }
+      ).format(d);
+    }
+
+    const poster = url => url || 'https://placehold.co/400x560/11182b/ffffff?text=No+Poster';
+    const badgeClass = s => s === 'watching'
+      ? 'bg-green-500/15 text-green-300 border-green-500/20'
+      : s === 'planned'
+        ? 'bg-amber-500/15 text-amber-300 border-amber-500/20'
+        : 'bg-sky-500/15 text-sky-300 border-sky-500/20';
+    const epLabel = ep => `S${String(ep.season).padStart(2, '0')}E${String(ep.number || 0).padStart(2, '0')}`;
+    const getReactionMap = row => row?.episode_reactions || {};
+    const getReaction = (row, epId) => getReactionMap(row)[epId] || 'none';
+
+    function getProgress(row, episodes = []) {
+      const total = episodes.length || 0;
+      const watched = (row?.watched_episode_ids || []).length;
+      return { total, watched, percent: total ? Math.round((watched / total) * 100) : 0 };
+    }
+
+    async function tvmaze(path) {
+      const res = await fetch(`https://api.tvmaze.com${path}`);
+      if (!res.ok) throw new Error('Ошибка TVMaze');
+      return res.json();
+    }
+
+    const tvmazeSearch = query => tvmaze(`/search/shows?q=${encodeURIComponent(query)}`);
+    const tvmazeShow = id => tvmaze(`/shows/${id}?embed[]=nextepisode&embed[]=previousepisode`);
+    const tvmazeEpisodes = id => tvmaze(`/shows/${id}/episodes`);
+    const tvmazeSchedule = () => tvmaze('/schedule?country=US');
+
+    async function bootstrap() {
+      state.loading = true;
+      render();
+      await loadRecommendations();
+      if (!state.supabase) {
+        state.loading = false;
+        render();
+        return;
+      }
+      const { data: { session } } = await state.supabase.auth.getSession();
+      state.session = session;
+      state.user = session?.user || null;
+      state.supabase.auth.onAuthStateChange(async (_event, sessionNow) => {
+        state.session = sessionNow;
+        state.user = sessionNow?.user || null;
+        if (state.user) await loadUserShows();
+        else {
+          state.userShows = [];
+          state.selectedShowRow = null;
+          state.selectedEpisodes = [];
+          state.dashboard = { nextToWatch: [], releaseCalendar: [] };
+        }
+        render();
+      });
+      if (state.user) await loadUserShows();
+      state.loading = false;
+      render();
+    }
+
+    async function handleAuthSubmit(e) {
+      e.preventDefault();
+      state.authError = '';
+      state.authInfo = '';
+      if (!state.supabase) {
+        state.authError = 'Сначала вставь SUPABASE_URL и SUPABASE_ANON_KEY в код.';
+        return render();
+      }
+      const form = new FormData(e.target);
+      const email = String(form.get('email') || '').trim();
+      const password = String(form.get('password') || '').trim();
+      if (!email || !password) {
+        state.authError = 'Заполни email и пароль.';
+        return render();
+      }
+      try {
+        state.loading = true;
+        render();
+        const method = state.authMode === 'register' ? 'signUp' : 'signInWithPassword';
+        const { error } = await state.supabase.auth[method]({ email, password });
+        if (error) throw error;
+        state.authInfo = state.authMode === 'register'
+          ? 'Регистрация выполнена. Если включено подтверждение почты, проверь email.'
+          : 'Успешный вход.';
+      } catch (err) {
+        state.authError = err.message || 'Ошибка авторизации';
+      } finally {
+        state.loading = false;
+        render();
+      }
+    }
+
+    const logout = async () => state.supabase && state.supabase.auth.signOut();
+
+    async function loadRecommendations() {
+      try {
+        const schedule = await tvmazeSchedule();
+        const unique = new Map();
+        for (const ep of schedule) {
+          const show = ep.show;
+          if (!show || unique.has(show.id)) continue;
+          unique.set(show.id, {
+            id: show.id,
+            name: show.name,
+            image: show.image,
+            genres: show.genres || [],
+            rating: show.rating,
+            summary: stripHtml(show.summary || ''),
+            premiered: show.premiered,
+            network: show.network?.name || show.webChannel?.name || '',
+            nextEpisodeName: ep.name,
+            nextEpisodeDate: ep.airstamp || ep.airdate
+          });
+          if (unique.size >= 8) break;
+        }
+        state.recommendedShows = [...unique.values()];
+      } catch (e) {
+        console.error('recommendations error', e);
+      }
+    }
+
+    async function loadUserShows() {
+      if (!state.supabase || !state.user) return;
+      state.loading = true;
+      render();
+      const { data, error } = await state.supabase
+        .from('user_shows')
+        .select('*')
+        .order('updated_at', { ascending: false });
+      state.loading = false;
+      if (error) {
+        alert('Ошибка загрузки user_shows: ' + error.message);
+        return render();
+      }
+      state.userShows = data || [];
+      await buildDashboard();
+      render();
+    }
+
+    async function buildDashboard() {
+      const rowsWithEpisodes = [];
+      for (const row of state.userShows.filter(s => s.status === 'watching')) {
+        try {
+          rowsWithEpisodes.push({ row, episodes: await tvmazeEpisodes(row.show_id) });
+        } catch (e) {
+          console.error(e);
+        }
+      }
+      state.dashboard.nextToWatch = rowsWithEpisodes
+        .map(({ row, episodes }) => ({ row, episode: episodes.find(ep => !(row.watched_episode_ids || []).includes(ep.id)) }))
+        .filter(Boolean)
+        .filter(item => item.episode)
+        .sort((a, b) => ((a.episode.season || 0) * 1000 + (a.episode.number || 0)) - ((b.episode.season || 0) * 1000 + (b.episode.number || 0)));
+      state.dashboard.releaseCalendar = state.userShows
+        .filter(r => r.status === 'watching' && r.next_episode_airdate)
+        .sort((a, b) => new Date(a.next_episode_airdate) - new Date(b.next_episode_airdate));
+    }
+
+    async function addShowToLibrary(show, status = 'planned') {
+      if (!state.supabase || !state.user) return alert('Сначала войди в аккаунт.');
+      busy('add-' + show.id, true);
+      try {
+        const full = await tvmazeShow(show.id);
+        const nextEp = full._embedded?.nextepisode || null;
+        const payload = {
+          user_id: state.user.id,
+          show_id: full.id,
+          status,
+          show_name: full.name,
+          poster_url: full.image?.original || full.image?.medium || null,
+          summary: stripHtml(full.summary || ''),
+          premiered: full.premiered || null,
+          genres: full.genres || [],
+          tvmaze_url: full.url || null,
+          show_payload: full,
+          watched_episode_ids: [],
+          episode_reactions: {},
+          next_episode_name: nextEp?.name || null,
+          next_episode_season: nextEp?.season || null,
+          next_episode_number: nextEp?.number || null,
+          next_episode_airdate: nextEp?.airstamp || nextEp?.airdate || null,
+          updated_at: new Date().toISOString()
+        };
+        const { error } = await state.supabase.from('user_shows').upsert(payload, { onConflict: 'user_id,show_id' });
+        if (error) throw error;
+        state.activeStatus = status;
+        state.searchNotice = `«${full.name}» добавлен в список «${STATUS[status]}».`;
+        await loadUserShows();
+      } catch (err) {
+        alert('Не удалось добавить сериал: ' + (err.message || 'Unknown error'));
+      } finally {
+        busy('add-' + show.id, false);
+      }
+    }
+
+    async function patchShow(rowId, patch) {
+      const { error } = await state.supabase.from('user_shows').update({ ...patch, updated_at: new Date().toISOString() }).eq('id', rowId);
+      if (error) throw error;
+    }
+
+    async function changeShowStatus(rowId, newStatus) {
+      if (!state.supabase) return;
+      busy('status-' + rowId, true);
+      try {
+        await patchShow(rowId, { status: newStatus });
+        await loadUserShows();
+        if (state.selectedShowRow?.id === rowId) state.selectedShowRow.status = newStatus;
+      } catch (err) {
+        alert('Ошибка смены статуса: ' + err.message);
+      } finally {
+        busy('status-' + rowId, false);
+      }
+    }
+
+    async function removeShow(rowId) {
+      if (!confirm('Удалить сериал из вашей библиотеки?') || !state.supabase) return;
+      busy('remove-' + rowId, true);
+      try {
+        const { error } = await state.supabase.from('user_shows').delete().eq('id', rowId);
+        if (error) throw error;
+        if (state.selectedShowRow?.id === rowId) {
+          state.selectedShowRow = null;
+          state.selectedEpisodes = [];
+        }
+        await loadUserShows();
+      } catch (err) {
+        alert('Ошибка удаления: ' + err.message);
+      } finally {
+        busy('remove-' + rowId, false);
+      }
+    }
+
+    async function openDetails(row) {
+      state.selectedShowRow = row;
+      state.selectedEpisodes = [];
+      render();
+      try {
+        state.selectedEpisodes = await tvmazeEpisodes(row.show_id);
+      } catch (err) {
+        alert('Не удалось загрузить эпизоды: ' + err.message);
+      }
+      render();
+    }
+
+    async function refreshNextEpisodeFields(row) {
+      try {
+        const full = await tvmazeShow(row.show_id);
+        const nextEp = full._embedded?.nextepisode || null;
+        await patchShow(row.id, {
+          show_payload: full,
+          next_episode_name: nextEp?.name || null,
+          next_episode_season: nextEp?.season || null,
+          next_episode_number: nextEp?.number || null,
+          next_episode_airdate: nextEp?.airstamp || nextEp?.airdate || null
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    async function toggleEpisode(row, episodeId, checked) {
+      if (!state.supabase) return;
+      const ids = new Set(row.watched_episode_ids || []);
+      checked ? ids.add(episodeId) : ids.delete(episodeId);
+      const watched_episode_ids = [...ids].sort((a, b) => a - b);
+      const total = state.selectedEpisodes.length;
+      const status = total && watched_episode_ids.length === total ? 'completed' : watched_episode_ids.length && row.status === 'planned' ? 'watching' : row.status;
+      busy('episode-' + row.id, true);
+      try {
+        await patchShow(row.id, { watched_episode_ids, status });
+        row.watched_episode_ids = watched_episode_ids;
+        row.status = status;
+        await refreshNextEpisodeFields(row);
+        await loadUserShows();
+        state.selectedShowRow = state.userShows.find(s => s.id === row.id) || row;
+      } catch (err) {
+        alert('Ошибка обновления эпизода: ' + err.message);
+      } finally {
+        busy('episode-' + row.id, false);
+      }
+    }
+
+    async function setReaction(row, episodeId, reaction) {
+      if (!state.supabase) return;
+      const reactions = { ...(row.episode_reactions || {}) };
+      reactions[episodeId] = reaction;
+      busy('reaction-' + row.id + '-' + episodeId, true);
+      try {
+        await patchShow(row.id, { episode_reactions: reactions });
+        row.episode_reactions = reactions;
+        await loadUserShows();
+        state.selectedShowRow = state.userShows.find(s => s.id === row.id) || row;
+      } catch (err) {
+        alert('Ошибка сохранения реакции: ' + err.message);
+      } finally {
+        busy('reaction-' + row.id + '-' + episodeId, false);
+      }
+    }
+
+    async function handleSearch(e) {
+      e?.preventDefault?.();
+      if (!state.query.trim()) return;
+      state.searching = true;
+      state.searchResults = [];
+      state.searchVisible = true;
+      render();
+      try {
+        state.searchResults = (await tvmazeSearch(state.query.trim())).map(item => item.show);
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        state.searching = false;
+        render();
+      }
+    }
+
+    function Header() {
+      return `
+        <header class="mb-8">
+          <div class="glass border border-line rounded-3xl shadow-soft p-5 md:p-7 flex flex-col gap-5 md:flex-row md:items-center md:justify-between">
+            <div>
+              <div class="inline-flex items-center gap-2 rounded-full border border-brand/30 bg-brand/10 px-3 py-1 text-xs text-violet-200 mb-3">
+                <span class="h-2 w-2 rounded-full bg-brand"></span>
+                Supabase + TVMaze
+              </div>
+              <h1 class="text-3xl md:text-4xl font-black tracking-tight">Serial Tracker</h1>
+              <p class="text-slate-300 mt-2 max-w-2xl">Отслеживай сериалы, смотри новинки, отмечай эпизоды и сохраняй реакции в одном темном приложении.</p>
+            </div>
+            <div class="flex flex-wrap gap-3 items-center">
+              ${state.user ? `
+                <div class="text-sm text-slate-300 rounded-2xl border border-line bg-panel2 px-4 py-3">
+                  Вошли как:<br><span class="font-semibold text-white">${esc(state.user.email || '')}</span>
+                </div>
+                <button data-action="logout" class="rounded-2xl px-4 py-3 bg-red-500/15 hover:bg-red-500/25 border border-red-500/20 text-red-200 transition">Выйти</button>
+              ` : `<div class="text-sm text-slate-300 rounded-2xl border border-line bg-panel2 px-4 py-3">Чтобы сохранять списки, войди через Supabase</div>`}
+            </div>
+          </div>
+        </header>`;
+    }
+
+    const ConfigWarning = () => state.supabase ? '' : `
+      <section class="mb-6">
+        <div class="rounded-3xl border border-amber-500/20 bg-amber-500/10 p-5 text-amber-100">
+          <h2 class="text-xl font-bold mb-2">Сначала подключи Supabase</h2>
+          <p class="text-sm leading-6 text-amber-50/90">Замени <code>PASTE_YOUR_SUPABASE_URL_HERE</code> и <code>PASTE_YOUR_SUPABASE_ANON_KEY_HERE</code> своими значениями из проекта Supabase.</p>
+        </div>
+      </section>`;
+
+    function AuthCard() {
+      if (state.user) return '';
+      return `
+        <section class="mb-8">
+          <div class="grid lg:grid-cols-2 gap-6">
+            <div class="glass border border-line rounded-3xl shadow-soft p-6">
+              <h2 class="text-2xl font-bold mb-2">Вход / регистрация</h2>
+              <p class="text-slate-300 mb-5">Простая авторизация по email и паролю через Supabase.</p>
+              <div class="inline-flex rounded-2xl border border-line bg-panel mb-5 p-1">
+                ${['login','register'].map(mode => `<button data-auth-mode="${mode}" class="px-4 py-2 rounded-xl ${state.authMode === mode ? 'bg-brand text-white' : 'text-slate-300'}">${mode === 'login' ? 'Вход' : 'Регистрация'}</button>`).join('')}
+              </div>
+              <form id="authForm" class="space-y-4">
+                <div><label class="block text-sm mb-2 text-slate-300">Email</label><input name="email" type="email" class="w-full rounded-2xl border border-line bg-panel2 px-4 py-3 outline-none focus:border-brand" placeholder="you@example.com" /></div>
+                <div><label class="block text-sm mb-2 text-slate-300">Пароль</label><input name="password" type="password" class="w-full rounded-2xl border border-line bg-panel2 px-4 py-3 outline-none focus:border-brand" placeholder="Минимум 6 символов" /></div>
+                <button class="w-full rounded-2xl px-4 py-3 bg-brand hover:bg-brand2 transition font-semibold">${state.authMode === 'register' ? 'Создать аккаунт' : 'Войти'}</button>
+              </form>
+              ${state.authError ? `<div class="mt-4 rounded-2xl border border-red-500/20 bg-red-500/10 text-red-200 px-4 py-3 text-sm">${esc(state.authError)}</div>` : ''}
+              ${state.authInfo ? `<div class="mt-4 rounded-2xl border border-green-500/20 bg-green-500/10 text-green-200 px-4 py-3 text-sm">${esc(state.authInfo)}</div>` : ''}
+            </div>
+            <div class="glass border border-line rounded-3xl shadow-soft p-6">
+              <h2 class="text-2xl font-bold mb-4">Что нового</h2>
+              <div class="grid sm:grid-cols-2 gap-4">
+                ${[
+                  ['Новинки', 'Блок рекомендаций с популярными новыми релизами.'],
+                  ['Реакции', 'Можно отметить серию как понравившуюся или нет.'],
+                  ['Скрытие поиска', 'Результаты поиска можно в любой момент свернуть.'],
+                  ['Чище код', 'Логика немного сокращена без потери функций.']
+                ].map(([t, d]) => `<div class="rounded-2xl border border-line bg-panel2 p-4"><div class="font-semibold mb-2">${t}</div><div class="text-sm text-slate-300 leading-6">${d}</div></div>`).join('')}
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function Recommendations() {
+      if (!state.user) return '';
+      return `
+        <section class="mb-8">
+          <div class="glass border border-line rounded-3xl shadow-soft p-6">
+            <div class="flex items-center justify-between gap-4 mb-5">
+              <div>
+                <h2 class="text-2xl font-bold">Рекомендации: популярные новинки</h2>
+                <p class="text-slate-300 mt-2">Свежие релизы из текущего расписания TVMaze.</p>
+              </div>
+            </div>
+            <div class="grid sm:grid-cols-2 xl:grid-cols-4 gap-5">
+              ${state.recommendedShows.length ? state.recommendedShows.map(show => `
+                <article class="rounded-3xl overflow-hidden border border-line bg-panel shadow-soft">
+                  <img src="${poster(show.image?.original || show.image?.medium)}" alt="${esc(show.name)}" class="w-full h-[320px] object-cover" />
+                  <div class="p-4">
+                    <div class="flex items-start justify-between gap-3">
+                      <h3 class="font-bold leading-tight">${esc(show.name)}</h3>
+                      ${show.rating?.average ? `<span class="text-xs rounded-full bg-white/10 px-2 py-1 text-slate-200">⭐ ${show.rating.average}</span>` : ''}
+                    </div>
+                    <div class="text-sm text-slate-400 mt-2">${esc((show.genres || []).join(' • ') || 'Жанры не указаны')}</div>
+                    <div class="text-sm text-slate-300 mt-3 summary-clamp">${esc(show.summary || 'Без описания')}</div>
+                    <div class="mt-3 text-xs text-slate-400">${show.nextEpisodeName ? `Ближайший релиз: ${esc(show.nextEpisodeName)} • ${fmtDate(show.nextEpisodeDate, true)}` : 'Дата релиза уточняется'}</div>
+                    <div class="mt-4 grid grid-cols-2 gap-2">
+                      <button data-add-rec="${show.id}" data-status="planned" class="rounded-2xl px-3 py-2 bg-amber-500/15 border border-amber-500/20 hover:bg-amber-500/25 text-amber-200 text-sm">В план</button>
+                      <button data-add-rec="${show.id}" data-status="watching" class="rounded-2xl px-3 py-2 bg-green-500/15 border border-green-500/20 hover:bg-green-500/25 text-green-200 text-sm">Смотреть</button>
+                    </div>
+                  </div>
+                </article>`).join('') : `<div class="text-slate-400">Пока не удалось загрузить новинки.</div>`}
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function SearchSection() {
+      if (!state.user) return '';
+      return `
+        <section class="mb-8">
+          <div class="glass border border-line rounded-3xl shadow-soft p-6">
+            <div class="flex flex-col lg:flex-row lg:items-end gap-4 justify-between mb-5">
+              <div>
+                <h2 class="text-2xl font-bold">Поиск сериалов</h2>
+                <p class="text-slate-300 mt-2">Найди сериал через TVMaze и добавь в нужный список.</p>
+              </div>
+              <div class="flex gap-2">
+                <button data-toggle-search class="rounded-2xl px-4 py-3 border border-line bg-panel2 hover:bg-white/5 text-sm">${state.searchVisible ? 'Скрыть результаты' : 'Показать результаты'}</button>
+                ${state.searchResults.length ? `<button data-clear-search class="rounded-2xl px-4 py-3 border border-line bg-panel2 hover:bg-white/5 text-sm">Очистить</button>` : ''}
+              </div>
+            </div>
+            <form id="searchForm" class="flex flex-col md:flex-row gap-3">
+              <input id="searchInput" value="${esc(state.query)}" placeholder="Например: Breaking Bad, Dark, The Office" class="flex-1 rounded-2xl border border-line bg-panel2 px-4 py-3 outline-none focus:border-brand" />
+              <button class="rounded-2xl px-5 py-3 bg-brand hover:bg-brand2 transition font-semibold min-w-[150px]">${state.searching ? 'Поиск...' : 'Найти'}</button>
+            </form>
+            ${state.searchNotice ? `<div class="mt-4 rounded-2xl border border-green-500/20 bg-green-500/10 text-green-200 px-4 py-3 text-sm">${esc(state.searchNotice)}</div>` : ''}
+            ${state.searchVisible ? `<div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-5 mt-6">${state.searchResults.map(SearchCard).join('') || `<div class="text-slate-400">Пока ничего не найдено.</div>`}</div>` : `<div class="mt-6 text-slate-400">Результаты скрыты. Нажми «Показать результаты».</div>`}
+          </div>
+        </section>`;
+    }
+
+    function SearchCard(show) {
+      const exists = state.userShows.find(s => s.show_id === show.id);
+      return `
+        <article class="rounded-3xl overflow-hidden border border-line bg-panel shadow-soft">
+          <img src="${poster(show.image?.original || show.image?.medium)}" alt="${esc(show.name)}" class="w-full h-[360px] object-cover" />
+          <div class="p-5">
+            <div class="flex items-start justify-between gap-3">
+              <h3 class="text-lg font-bold leading-tight">${esc(show.name)}</h3>
+              ${show.rating?.average ? `<span class="text-xs rounded-full bg-white/10 px-2 py-1 text-slate-200">⭐ ${show.rating.average}</span>` : ''}
+            </div>
+            <div class="text-sm text-slate-400 mt-2">${esc((show.genres || []).join(' • ') || 'Жанры не указаны')}</div>
+            <p class="text-sm text-slate-300 mt-3 leading-6 summary-clamp">${esc(stripHtml(show.summary || 'Без описания'))}</p>
+            <div class="mt-4">${exists ? `<span class="rounded-xl px-3 py-2 text-xs border ${badgeClass(exists.status)}">Уже в библиотеке: ${STATUS[exists.status]}</span>` : ''}</div>
+            <div class="mt-4 grid grid-cols-1 sm:grid-cols-3 gap-2">
+              ${['watching','planned','completed'].map(s => `<button data-add-show="${show.id}" data-status="${s}" class="rounded-2xl px-3 py-3 ${s === 'watching' ? 'bg-green-500/15 border-green-500/20 hover:bg-green-500/25 text-green-200' : s === 'planned' ? 'bg-amber-500/15 border-amber-500/20 hover:bg-amber-500/25 text-amber-200' : 'bg-sky-500/15 border-sky-500/20 hover:bg-sky-500/25 text-sky-200'} border text-sm font-medium ${isBusy('add-' + show.id) ? 'opacity-50 pointer-events-none' : ''}">${STATUS[s]}</button>`).join('')}
+            </div>
+          </div>
+        </article>`;
+    }
+
+    function Dashboard() {
+      if (!state.user) return '';
+      return `
+        <section class="mb-8">
+          <div class="grid xl:grid-cols-2 gap-6">
+            <div class="glass border border-line rounded-3xl shadow-soft p-6">
+              <h2 class="text-2xl font-bold mb-4">Следующий эпизод для просмотра</h2>
+              <div class="space-y-4">
+                ${state.dashboard.nextToWatch.length ? state.dashboard.nextToWatch.slice(0, 6).map(item => `
+                  <div class="rounded-2xl border border-line bg-panel2 p-4 flex gap-4">
+                    <img src="${poster(item.row.poster_url)}" class="w-20 h-28 object-cover rounded-xl" alt="${esc(item.row.show_name)}" />
+                    <div class="min-w-0">
+                      <div class="font-semibold text-lg">${esc(item.row.show_name)}</div>
+                      <div class="text-slate-300 mt-1">${epLabel(item.episode)} — ${esc(item.episode.name || 'Без названия')}</div>
+                      <div class="text-sm text-slate-400 mt-2">Дата выхода: ${fmtDate(item.episode.airstamp || item.episode.airdate)}</div>
+                      <button data-open-row="${item.row.id}" class="mt-3 rounded-xl px-3 py-2 bg-brand hover:bg-brand2 text-sm">Открыть детали</button>
+                    </div>
+                  </div>`).join('') : `<div class="text-slate-400">Пока нет данных. Добавь сериал в статус «Просмотр».</div>`}
+              </div>
+            </div>
+            <div class="glass border border-line rounded-3xl shadow-soft p-6">
+              <h2 class="text-2xl font-bold mb-4">Календарь релизов</h2>
+              <div class="space-y-4">
+                ${state.dashboard.releaseCalendar.length ? state.dashboard.releaseCalendar.slice(0, 10).map(item => `
+                  <div class="rounded-2xl border border-line bg-panel2 p-4 flex gap-4 items-center">
+                    <img src="${poster(item.poster_url)}" class="w-16 h-20 object-cover rounded-xl" alt="${esc(item.show_name)}" />
+                    <div>
+                      <div class="font-semibold">${esc(item.show_name)}</div>
+                      <div class="text-slate-300 text-sm mt-1">S${String(item.next_episode_season || 0).padStart(2,'0')}E${String(item.next_episode_number || 0).padStart(2,'0')} — ${esc(item.next_episode_name || 'Следующий эпизод')}</div>
+                      <div class="text-xs text-slate-400 mt-2">Выйдет: ${fmtDate(item.next_episode_airdate, true)}</div>
+                    </div>
+                  </div>`).join('') : `<div class="text-slate-400">Для сериалов из списка «Просмотр» пока нет будущих релизов.</div>`}
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function Library() {
+      if (!state.user) return '';
+      const filtered = state.userShows.filter(s => s.status === state.activeStatus);
+      return `
+        <section class="mb-8">
+          <div class="glass border border-line rounded-3xl shadow-soft p-6">
+            <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-5">
+              <div>
+                <h2 class="text-2xl font-bold">Моя библиотека</h2>
+                <p class="text-slate-300 mt-2">Управляй своими списками и открывай подробности по сериалам.</p>
+              </div>
+              <div class="inline-flex flex-wrap rounded-2xl border border-line bg-panel p-1">
+                ${['watching', 'planned', 'completed'].map(status => `<button data-filter-status="${status}" class="px-4 py-2 rounded-xl text-sm ${state.activeStatus === status ? 'bg-brand text-white' : 'text-slate-300'}">${STATUS[status]}</button>`).join('')}
+              </div>
+            </div>
+            <div class="grid sm:grid-cols-2 xl:grid-cols-3 gap-5">${filtered.length ? filtered.map(LibraryCard).join('') : `<div class="text-slate-400">В этом списке пока пусто.</div>`}</div>
+          </div>
+        </section>`;
+    }
+
+    function LibraryCard(row) {
+      const episodes = state.selectedShowRow?.id === row.id ? state.selectedEpisodes : [];
+      const progress = getProgress(row, episodes);
+      const width = episodes.length ? progress.percent : Math.min(((row.watched_episode_ids || []).length * 5), 100);
+      return `
+        <article class="rounded-3xl overflow-hidden border border-line bg-panel shadow-soft">
+          <img src="${poster(row.poster_url)}" alt="${esc(row.show_name)}" class="w-full h-[360px] object-cover" />
+          <div class="p-5">
+            <div class="flex items-start justify-between gap-3"><h3 class="text-lg font-bold leading-tight">${esc(row.show_name)}</h3><span class="rounded-full border px-2 py-1 text-xs ${badgeClass(row.status)}">${STATUS[row.status]}</span></div>
+            <div class="text-sm text-slate-400 mt-2">${esc((row.genres || []).join(' • ') || 'Жанры не указаны')}</div>
+            <p class="text-sm text-slate-300 mt-3 leading-6 summary-clamp">${esc(row.summary || 'Без описания')}</p>
+            <div class="mt-4"><div class="flex justify-between text-xs text-slate-400 mb-2"><span>Прогресс</span><span>${episodes.length ? `${progress.watched}/${progress.total}` : `${(row.watched_episode_ids || []).length} отмечено`}</span></div><div class="w-full h-2 rounded-full bg-white/10 overflow-hidden"><div class="h-full bg-gradient-to-r from-brand to-brand2" style="width:${width}%"></div></div></div>
+            ${row.next_episode_airdate ? `<div class="mt-4 rounded-2xl border border-line bg-panel2 p-3 text-sm text-slate-300">Следующий релиз:<br><span class="text-white font-medium">S${String(row.next_episode_season || 0).padStart(2,'0')}E${String(row.next_episode_number || 0).padStart(2,'0')} — ${esc(row.next_episode_name || 'Следующий эпизод')}</span><br><span class="text-slate-400">${fmtDate(row.next_episode_airdate, true)}</span></div>` : ''}
+            <div class="mt-4 grid grid-cols-2 gap-2"><button data-open-row="${row.id}" class="rounded-2xl px-3 py-3 bg-brand hover:bg-brand2 text-sm font-medium">Эпизоды</button><button data-remove-row="${row.id}" class="rounded-2xl px-3 py-3 bg-red-500/15 border border-red-500/20 hover:bg-red-500/25 text-sm font-medium text-red-200 ${isBusy('remove-' + row.id) ? 'opacity-50 pointer-events-none' : ''}">Удалить</button></div>
+            <div class="mt-2 grid grid-cols-3 gap-2">${['watching','planned','completed'].map(s => `<button data-change-status="${row.id}" data-status="${s}" class="rounded-2xl px-3 py-2 ${s === 'watching' ? 'bg-green-500/15 border-green-500/20 hover:bg-green-500/25' : s === 'planned' ? 'bg-amber-500/15 border-amber-500/20 hover:bg-amber-500/25' : 'bg-sky-500/15 border-sky-500/20 hover:bg-sky-500/25'} border text-xs ${isBusy('status-' + row.id) ? 'opacity-50 pointer-events-none' : ''}">${s === 'watching' ? 'В просмотр' : s === 'planned' ? 'План' : 'Готово'}</button>`).join('')}</div>
+          </div>
+        </article>`;
+    }
+
+    function Details() {
+      if (!state.user || !state.selectedShowRow) return '';
+      const row = state.selectedShowRow;
+      const watched = new Set(row.watched_episode_ids || []);
+      const seasons = new Map();
+      for (const ep of state.selectedEpisodes) {
+        if (!seasons.has(ep.season)) seasons.set(ep.season, []);
+        seasons.get(ep.season).push(ep);
+      }
+      return `
+        <section class="mb-8">
+          <div class="glass border border-line rounded-3xl shadow-soft p-6">
+            <div class="flex flex-col lg:flex-row gap-6">
+              <img src="${poster(row.poster_url)}" alt="${esc(row.show_name)}" class="w-full max-w-[280px] h-[390px] object-cover rounded-3xl border border-line" />
+              <div class="flex-1 min-w-0">
+                <div class="flex flex-col md:flex-row md:items-start md:justify-between gap-4">
+                  <div>
+                    <h2 class="text-3xl font-black">${esc(row.show_name)}</h2>
+                    <div class="text-slate-400 mt-2">${esc((row.genres || []).join(' • ') || 'Жанры не указаны')} ${row.premiered ? '• ' + esc(row.premiered) : ''}</div>
+                    <p class="text-slate-300 leading-7 mt-4">${esc(row.summary || 'Без описания')}</p>
+                  </div>
+                  <div class="rounded-2xl border ${badgeClass(row.status)} px-3 py-2 h-fit">${STATUS[row.status]}</div>
+                </div>
+                <div class="mt-5 grid md:grid-cols-3 gap-4">
+                  <div class="rounded-2xl border border-line bg-panel2 p-4"><div class="text-slate-400 text-sm">Всего отмечено</div><div class="text-2xl font-bold mt-2">${(row.watched_episode_ids || []).length}</div></div>
+                  <div class="rounded-2xl border border-line bg-panel2 p-4"><div class="text-slate-400 text-sm">Всего эпизодов</div><div class="text-2xl font-bold mt-2">${state.selectedEpisodes.length}</div></div>
+                  <div class="rounded-2xl border border-line bg-panel2 p-4"><div class="text-slate-400 text-sm">Осталось</div><div class="text-2xl font-bold mt-2">${Math.max(state.selectedEpisodes.length - (row.watched_episode_ids || []).length, 0)}</div></div>
+                </div>
+              </div>
+            </div>
+            <div class="mt-8 space-y-6">
+              ${state.selectedEpisodes.length ? [...seasons.entries()].sort((a,b)=>a[0]-b[0]).map(([season, episodes]) => {
+                const doneCount = episodes.filter(ep => watched.has(ep.id)).length;
+                return `
+                  <div class="rounded-3xl border border-line bg-panel p-5">
+                    <div class="flex items-center justify-between gap-3 mb-4">
+                      <div><h3 class="text-2xl font-bold">Сезон ${season}</h3><div class="text-slate-400 text-sm mt-1">${doneCount}/${episodes.length} отмечено ${doneCount === episodes.length ? '• сезон завершен' : ''}</div></div>
+                      <div class="w-40 h-2 rounded-full bg-white/10 overflow-hidden"><div class="h-full bg-gradient-to-r from-brand to-brand2" style="width:${Math.round((doneCount / episodes.length) * 100)}%"></div></div>
+                    </div>
+                    <div class="space-y-3">
+                      ${episodes.map(ep => `
+                        <div class="rounded-2xl border border-line bg-panel2 p-4">
+                          <div class="flex items-start gap-4">
+                            <input type="checkbox" data-episode-toggle="${row.id}" data-episode-id="${ep.id}" ${watched.has(ep.id) ? 'checked' : ''} class="mt-1 h-5 w-5" />
+                            <div class="min-w-0 flex-1">
+                              <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-2">
+                                <div class="font-medium">${epLabel(ep)} — ${esc(ep.name || 'Без названия')}</div>
+                                <div class="text-xs text-slate-400">${fmtDate(ep.airstamp || ep.airdate)}</div>
+                              </div>
+                              ${ep.summary ? `<div class="text-sm text-slate-300 mt-2 leading-6">${esc(stripHtml(ep.summary))}</div>` : ''}
+                              <div class="mt-3 flex flex-wrap gap-2 items-center">
+                                <button data-reaction="like" data-row-id="${row.id}" data-episode-id="${ep.id}" class="rounded-xl px-3 py-2 text-sm border ${getReaction(row, ep.id) === 'like' ? 'bg-green-500/20 text-green-200 border-green-500/30' : 'bg-white/5 text-slate-300 border-line'}">👍 Понравилось</button>
+                                <button data-reaction="dislike" data-row-id="${row.id}" data-episode-id="${ep.id}" class="rounded-xl px-3 py-2 text-sm border ${getReaction(row, ep.id) === 'dislike' ? 'bg-red-500/20 text-red-200 border-red-500/30' : 'bg-white/5 text-slate-300 border-line'}">👎 Не понравилось</button>
+                                <button data-reaction="none" data-row-id="${row.id}" data-episode-id="${ep.id}" class="rounded-xl px-3 py-2 text-sm border ${getReaction(row, ep.id) === 'none' ? 'bg-slate-500/20 text-slate-200 border-slate-500/30' : 'bg-white/5 text-slate-300 border-line'}">Сбросить</button>
+                                <span class="text-xs text-slate-400">Текущая реакция: ${REACTION_LABELS[getReaction(row, ep.id)]}</span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>`).join('')}
+                    </div>
+                  </div>`;
+              }).join('') : `<div class="text-slate-400">Загрузка эпизодов...</div>`}
+            </div>
+          </div>
+        </section>`;
+    }
+
+    function Footer() {
+  return '';
+}
+
+    function render() {
+      app.innerHTML = [Header(), ConfigWarning(), AuthCard(), Recommendations(), Dashboard(), SearchSection(), Library(), Details(), Footer()].join('');
+      bindEvents();
+    }
+
+    function bindEvents() {
+      $('#authForm')?.addEventListener('submit', handleAuthSubmit);
+      $('#searchForm')?.addEventListener('submit', handleSearch);
+      $('#searchInput')?.addEventListener('input', e => { state.query = e.target.value; });
+      $('[data-action="logout"]')?.addEventListener('click', logout);
+      $('[data-toggle-search]')?.addEventListener('click', () => { state.searchVisible = !state.searchVisible; render(); });
+      $('[data-clear-search]')?.addEventListener('click', () => { state.query = ''; state.searchResults = []; state.searchNotice = ''; render(); });
+
+      $$('[data-auth-mode]').forEach(btn => btn.addEventListener('click', () => {
+        state.authMode = btn.dataset.authMode;
+        state.authError = '';
+        state.authInfo = '';
+        render();
+      }));
+
+      $$('[data-add-show]').forEach(btn => btn.addEventListener('click', async () => {
+        const show = state.searchResults.find(s => s.id === Number(btn.dataset.addShow));
+        if (show) await addShowToLibrary(show, btn.dataset.status);
+      }));
+
+      $$('[data-add-rec]').forEach(btn => btn.addEventListener('click', async () => {
+        const show = state.recommendedShows.find(s => s.id === Number(btn.dataset.addRec));
+        if (show) await addShowToLibrary(show, btn.dataset.status);
+      }));
+
+      $$('[data-filter-status]').forEach(btn => btn.addEventListener('click', () => {
+        state.activeStatus = btn.dataset.filterStatus;
+        render();
+      }));
+
+      $$('[data-open-row]').forEach(btn => btn.addEventListener('click', async () => {
+        const row = state.userShows.find(s => s.id === btn.dataset.openRow);
+        if (row) {
+          await openDetails(row);
+          window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+        }
+      }));
+
+      $$('[data-remove-row]').forEach(btn => btn.addEventListener('click', () => removeShow(btn.dataset.removeRow)));
+      $$('[data-change-status]').forEach(btn => btn.addEventListener('click', () => changeShowStatus(btn.dataset.changeStatus, btn.dataset.status)));
+
+      $$('[data-episode-toggle]').forEach(cb => cb.addEventListener('change', async () => {
+        const row = state.userShows.find(s => s.id === cb.dataset.episodeToggle) || state.selectedShowRow;
+        if (row) await toggleEpisode(row, Number(cb.dataset.episodeId), cb.checked);
+      }));
+
+      $$('[data-reaction]').forEach(btn => btn.addEventListener('click', async () => {
+        const row = state.userShows.find(s => s.id === btn.dataset.rowId) || state.selectedShowRow;
+        if (row) await setReaction(row, Number(btn.dataset.episodeId), btn.dataset.reaction);
+      }));
+    }
+
+    render();
+    bootstrap();
+  </script>
+</body>
+</html>
